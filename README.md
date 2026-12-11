@@ -1,6 +1,8 @@
-# NFL Touchdown for ESP-Mosaico
+# Touchdown! for ESP-Mosaico
 
-A live NFL scoreboard for the Mosaico's 480×480 screen. When any team scores a
+![A live game and the touchdown celebration](preview.png)
+
+An unofficial live NFL scoreboard for the Mosaico's 480×480 screen. When any team scores a
 touchdown, the Mosaico shouts **"TouchDown!!"**, buzzes and plays a full-screen
 celebration in the scoring team's colours. A ticker along the bottom scrolls the
 plays as they happen.
@@ -59,13 +61,27 @@ Team names and colours come from the feed. No NFL or team logos are included.
 | `TD_SOUND` / `TD_VOLUME` | on / 85 % | the TouchDown!! shout |
 | `TD_VIBRATE` | on | buzz on a touchdown |
 
-## Build and install
+## Install
 
-From the workspace root, with the pinned ESP-IDF:
+From the **Mosaico Idea center**: find **Touchdown!** and install it. Set up
+Wi-Fi in Vibe Mode first.
+
+From source, in the workspace root with the pinned ESP-IDF:
 
 ```sh
 python mosaico.py iris system-update --project projects/nfl_touchdown
 ```
+
+Idea-center releases are built in a separate folder, with the bundled sound
+only (`-DTD_PUBLIC_RELEASE=ON`):
+
+```sh
+idf.py -B build-release -D TD_PUBLIC_RELEASE=ON -D ESP_IRIS_PYTHON=<iris python> system-update-bundle
+python mosaico.py project package --project projects/nfl_touchdown --output dist/touchdown-1.0.0.zip
+```
+
+Store assets (icon, preview, device presentations) come from
+`python tools/gen_store.py --font <NotoSansSC-Regular.ttf>`.
 
 ## Sound
 

@@ -2,8 +2,10 @@
 # generated default (tools/gen_sound.py). A local assets/touchdown_custom.pcm,
 # made with `tools/gen_sound.py --clip FILE`, takes its place when present; it
 # is git-ignored so third-party audio stays out of the repository.
+# Public releases (Idea center) build with -DTD_PUBLIC_RELEASE=ON, which always
+# uses the bundled clip.
 set(td_clip "${CMAKE_CURRENT_LIST_DIR}/assets/touchdown.pcm")
-if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/assets/touchdown_custom.pcm")
+if(NOT TD_PUBLIC_RELEASE AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/assets/touchdown_custom.pcm")
     set(td_clip "${CMAKE_CURRENT_LIST_DIR}/assets/touchdown_custom.pcm")
 endif()
 set(td_embed "${CMAKE_CURRENT_BINARY_DIR}/clip/touchdown.pcm")

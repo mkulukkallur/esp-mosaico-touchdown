@@ -1,0 +1,50 @@
+{
+  "schema": "mosaico-ideas/project-release/1",
+  "project": {
+    "title": "Touchdown!",
+    "content_type": "software",
+    "category_id": 26,
+    "tags": [
+      "sports",
+      "football",
+      "nfl",
+      "scores",
+      "live",
+      "ticker"
+    ],
+    "external_links": [
+      {
+        "label": "Source code on GitHub",
+        "url": "https://github.com/mkulukkallur/esp-mosaico-touchdown",
+        "platform": "github"
+      }
+    ]
+  },
+  "firmware": "build-release/nfl_touchdown-system-update.irisfw",
+  "website": {
+    "readme": "README.md",
+    "changelog": "CHANGELOG.md",
+    "covers": [
+      "preview.png",
+      "store/icon.png"
+    ],
+    "attachments": [
+      "LICENSE",
+      "components/app_ui/fonts/LICENSE",
+      "store/OFL-NotoSansSC.txt"
+    ]
+  },
+  "device": {
+    "default_locale": "en",
+    "presentations": {
+      "zh-CN": {
+        "mode": "prebuilt",
+        "display": "store/device/zh-CN/display.json"
+      },
+      "en": {
+        "mode": "prebuilt",
+        "display": "store/device/en/display.json"
+      }
+    }
+  }
+}
