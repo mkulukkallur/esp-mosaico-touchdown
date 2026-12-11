@@ -1,0 +1,29 @@
+menu "NFL Touchdown"
+
+    config TD_FAVORITE_TEAM
+        string "Follow only this team (abbreviation, e.g. KC; empty = every game)"
+        default ""
+        help
+            When set, touchdown alerts and the play ticker cover only games
+            involving this team. The scoreboard still shows every game.
+
+    config TD_POLL_LIVE_SEC
+        int "Seconds between scoreboard checks while games are live"
+        range 10 60
+        default 12
+
+    config TD_SOUND
+        bool "Shout TouchDown!! on the speaker"
+        default y
+
+    config TD_VOLUME
+        int "Speaker volume (%)"
+        depends on TD_SOUND
+        range 10 100
+        default 85
+
+    config TD_VIBRATE
+        bool "Buzz the vibration motor on a touchdown"
+        default y
+
+endmenu
