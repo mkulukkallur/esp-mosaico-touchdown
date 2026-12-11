@@ -15,15 +15,18 @@
 #define UI_MUTED 0x94a3b8
 
 typedef struct {
-    lv_font_t *huge;   /* celebration headline */
-    lv_font_t *big;    /* scores, team name */
-    lv_font_t *mid;    /* team abbreviations, header */
-    lv_font_t *ticker; /* scrolling plays */
+    lv_font_t *huge;   /* celebration headline, single-game scores */
+    lv_font_t *xl;     /* single-game team abbreviations */
+    lv_font_t *big;    /* team name in the celebration */
+    lv_font_t *mid;    /* header, scorer */
+    lv_font_t *ticker; /* scrolling plays, down & distance */
     lv_font_t *small;  /* details */
-    lv_font_t *tiny;   /* down & distance */
 } ui_fonts_t;
 
 const ui_fonts_t *ui_fonts(void);
+
+/* Hide the scoreboard and ticker while a celebration covers the screen. */
+void ui_board_set_hidden(bool hidden);
 
 /* Celebration overlay (ui_celebrate.c). */
 void ui_celebrate_init(void);

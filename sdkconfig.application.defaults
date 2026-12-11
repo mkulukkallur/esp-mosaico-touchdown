@@ -22,3 +22,7 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 # The scoreboard response is ~250 KB; large buffers and the JSON tree go to PSRAM
 CONFIG_SPIRAM_USE_MALLOC=y
+# Keep internal RAM for DMA (display SPI, Wi-Fi): only allocations up to 1 KB
+# prefer internal RAM; Tiny TTF glyph caches (84 px score digits) go to PSRAM.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

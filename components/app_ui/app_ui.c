@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-/* Scoreboard pages and the play ticker. The celebration lives in
- * ui_celebrate.c. */
+/* Scoreboard and play ticker. The screen never pages:
+ *  - one current game: a large view with clock, down & distance and possession;
+ *  - several current games: a fixed grid with every game's score;
+ *  - no game live: the next game (or the latest final) in the large view.
+ * Objects are created once; a board update only changes text, and the grid is
+ * re-laid out only when the set of games shown changes. The celebration lives
+ * in ui_celebrate.c. */
 #include "app_ui.h"
 
 #include <stdio.h>
@@ -13,23 +18,25 @@
 
 static const char *TAG = "app_ui";
 
-#define ROWS_PER_PAGE 4
-#define ROW_W 420
-#define ROW_H 68
-#define ROW_GAP 6
-#define ROWS_Y 96
+#define AREA_X 30
+#define AREA_Y 96
+#define AREA_W 420
+#define AREA_H 296
+#define GRID_GAP 6
+#define GRID_ONE_COLUMN_MAX 4
+#define GRID_ROW_MAX_H 70
 #define TICKER_Y 400
 #define TICKER_H 46
-#define DOTS_Y 458
-#define PAGE_MS 8000
 #define TICKER_PX_PER_S 120
 #define TICKER_GAP_MS 400
 #define TICKER_QUEUE 12
 #define TICKER_TEXT 360
 #define DISPLAY_TASK_STACK (16 * 1024)
+#define COL_AWAY_X 130
+#define COL_HOME_X 350
 
-#define COLOR_ROW 0x16213a
-#define COLOR_ROW_FAV 0x1f2f52
+#define COLOR_CELL 0x16213a
+#define COLOR_CELL_FAV 0x1f2f52
 #define COLOR_LIVE 0x22c55e
 #define COLOR_DOWN 0xfacc15
 #define COLOR_REDZONE 0xf87171
@@ -41,27 +48,46 @@ extern const uint8_t k_ttf_bold_end[] asm("_binary_DejaVuSans_Bold_ttf_end");
 extern const uint8_t k_ttf_reg_start[] asm("_binary_DejaVuSans_ttf_start");
 extern const uint8_t k_ttf_reg_end[] asm("_binary_DejaVuSans_ttf_end");
 
+typedef enum {
+    VIEW_EMPTY,
+    VIEW_SINGLE,
+    VIEW_GRID,
+} view_t;
+
+typedef struct {
+    lv_obj_t *bar, *abbr, *name, *score, *ball;
+} single_side_t;
+
+typedef struct {
+    lv_obj_t *root;
+    single_side_t away, home;
+    lv_obj_t *at, *down;
+} single_view_t;
+
 typedef struct {
     lv_obj_t *box;
-    lv_obj_t *away_bar, *away_abbr, *away_score, *away_ball;
-    lv_obj_t *home_bar, *home_abbr, *home_score, *home_ball;
-    lv_obj_t *detail, *down;
-} ui_row_t;
+    lv_obj_t *away_bar, *away_abbr, *away_score;
+    lv_obj_t *home_bar, *home_abbr, *home_score;
+    lv_obj_t *dash;
+} grid_cell_t;
 
 /* Single owner: the LVGL objects and UI state below are only touched with the
  * display lock held. The board copy and ticker queue live in PSRAM. */
 static struct {
     ui_fonts_t fonts;
+    lv_font_t *grid_abbr, *grid_score; /* resized to the grid's row height */
     const char *favorite;
     app_ui_status_t status;
+    lv_obj_t *content; /* everything but the celebration; hidden while it plays */
     lv_obj_t *title, *subtitle, *message;
-    ui_row_t rows[ROWS_PER_PAGE];
-    lv_obj_t *dots[FEED_MAX_GAMES / ROWS_PER_PAGE];
-    lv_obj_t *ticker_band, *ticker_label;
-    lv_timer_t *page_timer;
+    single_view_t single;
+    grid_cell_t cells[FEED_MAX_GAMES];
+    lv_obj_t *ticker_label;
     feed_scoreboard_t *board;
-    int order[FEED_MAX_GAMES];
-    int page;
+    int shown[FEED_MAX_GAMES]; /* indices into board of the games on screen */
+    int shown_count;
+    view_t view;
+    char layout_key[FEED_MAX_GAMES * 16]; /* ids shown; relayout only on change */
     char (*queue)[TICKER_TEXT];
     int q_head, q_count;
     bool ticker_running;
@@ -118,159 +144,244 @@ static lv_obj_t *mk_box(lv_obj_t *parent, int w, int h, uint32_t color, int radi
 
 static void set_hidden(lv_obj_t *o, bool hidden)
 {
-    if (hidden) {
-        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    if (hidden != lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
+        if (hidden) {
+            lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }
 
-/* ---------- scoreboard ---------- */
-
-static int game_rank(const feed_game_t *g)
+/* Only touch a label when its text really changes: no needless redraws. */
+static void set_text(lv_obj_t *l, const char *text)
 {
-    if (s_ui.favorite[0] && feed_game_followed(g, s_ui.favorite)) {
-        return 0;
-    }
-    switch (g->state) {
-    case FEED_GAME_LIVE:
-        return 1;
-    case FEED_GAME_PRE:
-        return 2;
-    default:
-        return 3;
+    if (strcmp(lv_label_get_text(l), text) != 0) {
+        lv_label_set_text(l, text);
     }
 }
 
-/* Live games first, then upcoming by kickoff, then finals. */
-static void sort_games(void)
+static void set_int(lv_obj_t *l, int v)
+{
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%d", v);
+    set_text(l, buf);
+}
+
+static void set_color(lv_obj_t *o, lv_style_prop_t prop, uint32_t color)
+{
+    lv_style_value_t v = {.color = lv_color_hex(color)};
+    if (!lv_color_eq(lv_obj_get_style_prop(o, 0, prop).color, v.color)) {
+        lv_obj_set_local_style_prop(o, prop, v, 0);
+    }
+}
+
+static bool is_fav(const feed_game_t *g)
+{
+    return s_ui.favorite[0] && feed_game_followed(g, s_ui.favorite);
+}
+
+/* ---------- choosing what to show ---------- */
+
+/* Live games (favorite first, then kickoff order); else the next game; else
+ * the most recent final. */
+static void choose_games(void)
 {
     const feed_scoreboard_t *b = s_ui.board;
-    for (int i = 0; i < b->count; i++) {
-        s_ui.order[i] = i;
-    }
-    for (int i = 1; i < b->count; i++) {
-        const int v = s_ui.order[i];
-        const feed_game_t *gv = &b->games[v];
-        int j = i - 1;
-        while (j >= 0) {
-            const feed_game_t *gj = &b->games[s_ui.order[j]];
-            const int rv = game_rank(gv), rj = game_rank(gj);
-            if (rj < rv || (rj == rv && gj->kickoff <= gv->kickoff)) {
-                break;
+    s_ui.shown_count = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < b->count; i++) {
+            const feed_game_t *g = &b->games[i];
+            if (g->state == FEED_GAME_LIVE && is_fav(g) == (pass == 0)) {
+                s_ui.shown[s_ui.shown_count++] = i;
             }
-            s_ui.order[j + 1] = s_ui.order[j];
-            j--;
         }
-        s_ui.order[j + 1] = v;
+    }
+    if (s_ui.shown_count > 0) {
+        return;
+    }
+    int best = -1;
+    for (int i = 0; i < b->count; i++) {
+        const feed_game_t *g = &b->games[i];
+        if (g->state != FEED_GAME_PRE) {
+            continue;
+        }
+        const feed_game_t *cur = best >= 0 ? &b->games[best] : NULL;
+        if (!cur || (is_fav(g) && !is_fav(cur)) ||
+                (is_fav(g) == is_fav(cur) && g->kickoff < cur->kickoff)) {
+            best = i;
+        }
+    }
+    for (int i = 0; best < 0 && i < b->count; i++) {
+        if (b->games[i].state == FEED_GAME_FINAL) {
+            best = i; /* keep the latest kickoff among finals */
+            for (int j = i + 1; j < b->count; j++) {
+                if (b->games[j].state == FEED_GAME_FINAL &&
+                        b->games[j].kickoff > b->games[best].kickoff) {
+                    best = j;
+                }
+            }
+        }
+    }
+    if (best >= 0) {
+        s_ui.shown[s_ui.shown_count++] = best;
     }
 }
 
-static int page_count(void)
-{
-    const int n = s_ui.board->count;
-    return n == 0 ? 0 : (n + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE;
-}
+/* ---------- single game view ---------- */
 
-static void fill_side(lv_obj_t *bar, lv_obj_t *abbr, lv_obj_t *score, lv_obj_t *ball,
-                      const feed_game_t *g, const feed_team_t *t, const feed_team_t *other)
+static void fill_single_side(single_side_t *s, const feed_game_t *g, const feed_team_t *t,
+                             const feed_team_t *other)
 {
-    lv_obj_set_style_bg_color(bar, lv_color_hex(t->color), 0);
-    lv_label_set_text(abbr, t->abbr);
-    lv_label_set_text_fmt(score, "%d", t->score);
-    set_hidden(score, g->state == FEED_GAME_PRE);
+    set_color(s->bar, LV_STYLE_BG_COLOR, t->color);
+    set_text(s->abbr, t->abbr);
+    set_text(s->name, t->name);
+    set_int(s->score, t->score);
+    set_hidden(s->score, g->state == FEED_GAME_PRE);
     const bool losing = g->state == FEED_GAME_FINAL && t->score < other->score;
-    lv_obj_set_style_text_color(score, lv_color_hex(losing ? UI_MUTED : UI_TEXT), 0);
-    lv_obj_set_style_text_color(abbr, lv_color_hex(losing ? UI_MUTED : UI_TEXT), 0);
-    set_hidden(ball, g->state != FEED_GAME_LIVE || strcmp(g->possession, t->id) != 0);
+    set_color(s->score, LV_STYLE_TEXT_COLOR, losing ? UI_MUTED : UI_TEXT);
+    set_hidden(s->ball, g->state != FEED_GAME_LIVE || strcmp(g->possession, t->id) != 0);
 }
 
-static void fill_row(ui_row_t *r, const feed_game_t *g)
+static void fill_single(const feed_game_t *g)
 {
-    const bool fav = s_ui.favorite[0] && feed_game_followed(g, s_ui.favorite);
-    lv_obj_set_style_bg_color(r->box, lv_color_hex(fav ? COLOR_ROW_FAV : COLOR_ROW), 0);
-    fill_side(r->away_bar, r->away_abbr, r->away_score, r->away_ball, g, &g->away, &g->home);
-    fill_side(r->home_bar, r->home_abbr, r->home_score, r->home_ball, g, &g->home, &g->away);
-    lv_label_set_text(r->detail, g->detail);
-    lv_obj_set_style_text_color(r->detail,
-                                lv_color_hex(g->state == FEED_GAME_LIVE ? COLOR_LIVE : UI_MUTED), 0);
-    lv_label_set_text(r->down, g->state == FEED_GAME_LIVE ? g->down : "");
-    lv_obj_set_style_text_color(r->down, lv_color_hex(g->red_zone ? COLOR_REDZONE : COLOR_DOWN), 0);
-    set_hidden(r->box, false);
+    single_view_t *v = &s_ui.single;
+    fill_single_side(&v->away, g, &g->away, &g->home);
+    fill_single_side(&v->home, g, &g->home, &g->away);
+    set_text(s_ui.title, g->state == FEED_GAME_LIVE ? "LIVE"
+             : g->state == FEED_GAME_PRE ? "NEXT GAME" : "FINAL");
+    set_color(s_ui.title, LV_STYLE_TEXT_COLOR, g->state == FEED_GAME_LIVE ? COLOR_LIVE : UI_TEXT);
+    set_text(s_ui.subtitle, g->detail);
+    set_text(v->down, g->state == FEED_GAME_LIVE ? g->down : "");
+    set_color(v->down, LV_STYLE_TEXT_COLOR, g->red_zone ? COLOR_REDZONE : COLOR_DOWN);
 }
+
+/* ---------- grid view ---------- */
+
+static void layout_grid(int n)
+{
+    const int cols = n <= GRID_ONE_COLUMN_MAX ? 1 : 2;
+    const int rows = (n + cols - 1) / cols;
+    int h = (AREA_H - GRID_GAP * (rows - 1)) / rows;
+    if (h > GRID_ROW_MAX_H) {
+        h = GRID_ROW_MAX_H;
+    }
+    const int w = (AREA_W - GRID_GAP * (cols - 1)) / cols;
+    const int total_h = rows * h + (rows - 1) * GRID_GAP;
+    const int y0 = AREA_Y + (AREA_H - total_h) / 2;
+    /* Scores about 60% of the row height; abbreviations a bit smaller. */
+    int score_px = h * 6 / 10;
+    if (score_px > 36) {
+        score_px = 36;
+    }
+    if (cols == 2 && score_px > 28) {
+        score_px = 28;
+    }
+    lv_tiny_ttf_set_size(s_ui.grid_score, score_px);
+    lv_tiny_ttf_set_size(s_ui.grid_abbr, score_px * 3 / 4);
+    /* Labels using the resized fonts must be re-measured. */
+    lv_obj_report_style_change(NULL);
+    const int inset = cols == 1 ? 18 : 12;
+    const int score_off = cols == 1 ? 50 : 26;
+
+    for (int i = 0; i < FEED_MAX_GAMES; i++) {
+        grid_cell_t *c = &s_ui.cells[i];
+        if (i >= n) {
+            set_hidden(c->box, true);
+            continue;
+        }
+        lv_obj_set_size(c->box, w, h);
+        lv_obj_set_pos(c->box, AREA_X + (i % cols) * (w + GRID_GAP), y0 + (i / cols) * (h + GRID_GAP));
+        lv_obj_set_height(c->away_bar, h);
+        lv_obj_set_height(c->home_bar, h);
+        lv_obj_align(c->away_abbr, LV_ALIGN_LEFT_MID, inset, 0);
+        lv_obj_align(c->home_abbr, LV_ALIGN_RIGHT_MID, -inset, 0);
+        lv_obj_align(c->away_score, LV_ALIGN_RIGHT_MID, -(w / 2 + score_off / 2), 0);
+        lv_obj_align(c->home_score, LV_ALIGN_LEFT_MID, w / 2 + score_off / 2, 0);
+        lv_obj_align(c->dash, LV_ALIGN_CENTER, 0, 0);
+        set_hidden(c->box, false);
+    }
+}
+
+static void fill_cell(grid_cell_t *c, const feed_game_t *g)
+{
+    set_color(c->box, LV_STYLE_BG_COLOR, is_fav(g) ? COLOR_CELL_FAV : COLOR_CELL);
+    set_color(c->away_bar, LV_STYLE_BG_COLOR, g->away.color);
+    set_color(c->home_bar, LV_STYLE_BG_COLOR, g->home.color);
+    set_text(c->away_abbr, g->away.abbr);
+    set_text(c->home_abbr, g->home.abbr);
+    set_int(c->away_score, g->away.score);
+    set_int(c->home_score, g->home.score);
+}
+
+/* ---------- render ---------- */
 
 static void show_message(const char *text)
 {
-    lv_label_set_text(s_ui.message, text);
+    set_text(s_ui.message, text ? text : "");
     set_hidden(s_ui.message, text == NULL || !text[0]);
 }
 
-static void render_page(void)
+static void build_layout_key(char *key, size_t n)
 {
-    const feed_scoreboard_t *b = s_ui.board;
-    const int pages = page_count();
-    if (s_ui.page >= pages) {
-        s_ui.page = 0;
-    }
-    for (int i = 0; i < ROWS_PER_PAGE; i++) {
-        const int idx = s_ui.page * ROWS_PER_PAGE + i;
-        if (s_ui.status != APP_UI_STATUS_NO_WIFI && idx < b->count) {
-            fill_row(&s_ui.rows[i], &b->games[s_ui.order[idx]]);
-        } else {
-            set_hidden(s_ui.rows[i].box, true);
-        }
-    }
-    const int ndots = (int)(sizeof(s_ui.dots) / sizeof(s_ui.dots[0]));
-    const int x0 = UI_SCREEN / 2 - (pages * 16) / 2;
-    for (int i = 0; i < ndots; i++) {
-        set_hidden(s_ui.dots[i], pages < 2 || i >= pages);
-        lv_obj_set_pos(s_ui.dots[i], x0 + i * 16 + 4, DOTS_Y);
-        lv_obj_set_style_bg_color(s_ui.dots[i],
-                                  lv_color_hex(i == s_ui.page ? UI_TEXT : 0x475569), 0);
+    size_t len = (size_t)snprintf(key, n, "%d:", s_ui.status == APP_UI_STATUS_NO_WIFI);
+    for (int i = 0; i < s_ui.shown_count && len < n; i++) {
+        len += (size_t)snprintf(key + len, n - len, "%s,", s_ui.board->games[s_ui.shown[i]].id);
     }
 }
 
-static void render_header(void)
+static void render(void)
 {
-    const feed_scoreboard_t *b = s_ui.board;
-    int live = 0;
-    for (int i = 0; i < b->count; i++) {
-        live += b->games[i].state == FEED_GAME_LIVE;
+    choose_games();
+    const int n = s_ui.status == APP_UI_STATUS_NO_WIFI ? 0 : s_ui.shown_count;
+    const view_t view = n == 0 ? VIEW_EMPTY : n == 1 ? VIEW_SINGLE : VIEW_GRID;
+
+    char key[sizeof(s_ui.layout_key)];
+    build_layout_key(key, sizeof(key));
+    const bool relayout = view != s_ui.view || strcmp(key, s_ui.layout_key) != 0;
+    if (relayout) {
+        strcpy(s_ui.layout_key, key);
+        s_ui.view = view;
+        set_hidden(s_ui.single.root, view != VIEW_SINGLE);
+        if (view == VIEW_GRID) {
+            layout_grid(n);
+        } else {
+            for (int i = 0; i < FEED_MAX_GAMES; i++) {
+                set_hidden(s_ui.cells[i].box, true);
+            }
+        }
     }
+
+    if (view == VIEW_SINGLE) {
+        fill_single(&s_ui.board->games[s_ui.shown[0]]);
+    } else if (view == VIEW_GRID) {
+        for (int i = 0; i < n; i++) {
+            fill_cell(&s_ui.cells[i], &s_ui.board->games[s_ui.shown[i]]);
+        }
+        set_text(s_ui.title, "LIVE");
+        set_color(s_ui.title, LV_STYLE_TEXT_COLOR, COLOR_LIVE);
+        char sub[32];
+        snprintf(sub, sizeof(sub), "%d games", n);
+        set_text(s_ui.subtitle, sub);
+    } else {
+        set_text(s_ui.title, "NFL");
+        set_color(s_ui.title, LV_STYLE_TEXT_COLOR, UI_TEXT);
+        set_text(s_ui.subtitle, "");
+    }
+
     switch (s_ui.status) {
     case APP_UI_STATUS_NO_WIFI:
-        lv_label_set_text(s_ui.subtitle, "Set up Wi-Fi in Vibe Mode");
         show_message("No Wi-Fi saved.\nOpen Vibe Mode and\nconnect to Wi-Fi first.");
-        return;
+        break;
     case APP_UI_STATUS_CONNECTING:
-        lv_label_set_text(s_ui.subtitle, "Connecting\xE2\x80\xA6");
+        show_message(n ? NULL : "Connecting\xE2\x80\xA6");
         break;
     case APP_UI_STATUS_FEED_ERROR:
-        lv_label_set_text(s_ui.subtitle, "Scores unavailable, retrying");
+        show_message(n ? NULL : "Scores unavailable,\nretrying\xE2\x80\xA6");
         break;
     default:
-        if (live) {
-            lv_label_set_text_fmt(s_ui.subtitle, "Week %d  \xC2\xB7  %d live", b->week, live);
-        } else {
-            lv_label_set_text_fmt(s_ui.subtitle, "Week %d", b->week);
-        }
+        show_message(n ? NULL : "No NFL games\nscheduled");
         break;
-    }
-    lv_obj_set_style_text_color(s_ui.subtitle, lv_color_hex(live ? COLOR_LIVE : UI_MUTED), 0);
-    if (b->count == 0) {
-        show_message(s_ui.status == APP_UI_STATUS_OK ? "No NFL games on\nthe scoreboard"
-                     : "Loading scores\xE2\x80\xA6");
-    } else {
-        show_message(NULL);
-    }
-}
-
-static void on_page_timer(lv_timer_t *t)
-{
-    (void)t;
-    if (page_count() > 1) {
-        s_ui.page = (s_ui.page + 1) % page_count();
-        render_page();
     }
 }
 
@@ -285,28 +396,21 @@ static void ticker_done(lv_anim_t *a)
     ticker_next();
 }
 
-/* Idle line when no plays are queued: live scores, else upcoming games. */
+/* Idle line when no plays are queued: the scores of the games on screen. */
 static void idle_line(char *out, size_t n)
 {
-    const feed_scoreboard_t *b = s_ui.board;
     size_t len = 0;
     out[0] = '\0';
-    for (int pass = 0; pass < 2 && len == 0; pass++) {
-        const feed_game_state_t want = pass == 0 ? FEED_GAME_LIVE : FEED_GAME_PRE;
-        for (int i = 0; i < b->count && len + 80 < n; i++) {
-            const feed_game_t *g = &b->games[s_ui.order[i]];
-            if (g->state != want) {
-                continue;
-            }
-            if (want == FEED_GAME_LIVE) {
-                len += (size_t)snprintf(out + len, n - len, "%s%s %d - %s %d (%s)",
-                                        len ? "   \xE2\x80\xA2   " : "", g->away.abbr,
-                                        g->away.score, g->home.abbr, g->home.score, g->detail);
-            } else {
-                len += (size_t)snprintf(out + len, n - len, "%s%s @ %s  %s",
-                                        len ? "   \xE2\x80\xA2   " : "Next: ", g->away.abbr,
-                                        g->home.abbr, g->detail);
-            }
+    for (int i = 0; i < s_ui.shown_count && len + 80 < n; i++) {
+        const feed_game_t *g = &s_ui.board->games[s_ui.shown[i]];
+        if (g->state == FEED_GAME_PRE) {
+            len += (size_t)snprintf(out + len, n - len, "%s%s @ %s  \xC2\xB7  %s",
+                                    len ? "   \xE2\x80\xA2   " : "Next: ", g->away.abbr,
+                                    g->home.abbr, g->detail);
+        } else {
+            len += (size_t)snprintf(out + len, n - len, "%s%s %d - %s %d (%s)",
+                                    len ? "   \xE2\x80\xA2   " : "", g->away.abbr, g->away.score,
+                                    g->home.abbr, g->home.score, g->detail);
         }
     }
     if (len == 0) {
@@ -345,17 +449,14 @@ static void ticker_next(void)
     s_ui.ticker_running = true;
 }
 
-/* ---------- touch ---------- */
-
-static void on_tap(lv_event_t *e)
+void ui_board_set_hidden(bool hidden)
 {
-    (void)e;
-    if (page_count() > 1) {
-        s_ui.page = (s_ui.page + 1) % page_count();
-        render_page();
-        lv_timer_reset(s_ui.page_timer);
+    if (s_ui.content) {
+        set_hidden(s_ui.content, hidden);
     }
 }
+
+/* ---------- touch ---------- */
 
 static void on_long_press(lv_event_t *e)
 {
@@ -367,54 +468,69 @@ static void on_long_press(lv_event_t *e)
 
 /* ---------- construction ---------- */
 
-static void build_row(ui_row_t *r, lv_obj_t *scr, int y)
+static void build_single_side(single_side_t *s, lv_obj_t *root, int cx)
 {
     const ui_fonts_t *f = &s_ui.fonts;
-    r->box = mk_box(scr, ROW_W, ROW_H, COLOR_ROW, 14);
-    lv_obj_set_pos(r->box, (UI_SCREEN - ROW_W) / 2, y);
-    lv_obj_set_style_clip_corner(r->box, true, 0);
+    s->bar = mk_box(root, 150, 10, 0x334155, 5);
+    lv_obj_align(s->bar, LV_ALIGN_TOP_MID, cx - UI_SCREEN / 2, 108);
+    s->abbr = mk_label(root, f->xl, UI_TEXT);
+    lv_obj_align(s->abbr, LV_ALIGN_TOP_MID, cx - UI_SCREEN / 2, 126);
+    s->name = mk_label(root, f->small, UI_MUTED);
+    lv_obj_align(s->name, LV_ALIGN_TOP_MID, cx - UI_SCREEN / 2, 176);
+    s->score = mk_label(root, f->huge, UI_TEXT);
+    lv_obj_align(s->score, LV_ALIGN_TOP_MID, cx - UI_SCREEN / 2, 202);
+    s->ball = mk_box(root, 26, 16, COLOR_BALL, LV_RADIUS_CIRCLE);
+    lv_obj_align(s->ball, LV_ALIGN_TOP_MID, cx - UI_SCREEN / 2, 308);
+    set_hidden(s->ball, true);
+}
 
-    r->away_bar = mk_box(r->box, 7, ROW_H, 0x334155, 0);
-    lv_obj_align(r->away_bar, LV_ALIGN_LEFT_MID, 0, 0);
-    r->away_abbr = mk_label(r->box, f->mid, UI_TEXT);
-    lv_obj_align(r->away_abbr, LV_ALIGN_LEFT_MID, 18, 0);
-    r->away_ball = mk_box(r->box, 14, 9, COLOR_BALL, LV_RADIUS_CIRCLE);
-    lv_obj_align(r->away_ball, LV_ALIGN_LEFT_MID, 30, 22);
-    r->away_score = mk_label(r->box, f->big, UI_TEXT);
-    lv_obj_align(r->away_score, LV_ALIGN_LEFT_MID, 92, 0);
+static void build_single(lv_obj_t *scr)
+{
+    single_view_t *v = &s_ui.single;
+    v->root = lv_obj_create(scr);
+    lv_obj_remove_style_all(v->root);
+    lv_obj_set_size(v->root, UI_SCREEN, TICKER_Y);
+    lv_obj_remove_flag(v->root, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    build_single_side(&v->away, v->root, COL_AWAY_X);
+    build_single_side(&v->home, v->root, COL_HOME_X);
+    v->at = mk_label(v->root, s_ui.fonts.big, UI_MUTED);
+    lv_label_set_text(v->at, "@");
+    lv_obj_align(v->at, LV_ALIGN_TOP_MID, 0, 238);
+    v->down = mk_label(v->root, s_ui.fonts.ticker, COLOR_DOWN);
+    lv_obj_align(v->down, LV_ALIGN_TOP_MID, 0, 344);
+    set_hidden(v->root, true);
+}
 
-    r->home_bar = mk_box(r->box, 7, ROW_H, 0x334155, 0);
-    lv_obj_align(r->home_bar, LV_ALIGN_RIGHT_MID, 0, 0);
-    r->home_abbr = mk_label(r->box, f->mid, UI_TEXT);
-    lv_obj_align(r->home_abbr, LV_ALIGN_RIGHT_MID, -18, 0);
-    r->home_ball = mk_box(r->box, 14, 9, COLOR_BALL, LV_RADIUS_CIRCLE);
-    lv_obj_align(r->home_ball, LV_ALIGN_RIGHT_MID, -30, 22);
-    r->home_score = mk_label(r->box, f->big, UI_TEXT);
-    lv_obj_align(r->home_score, LV_ALIGN_RIGHT_MID, -92, 0);
-
-    r->detail = mk_label(r->box, f->small, UI_MUTED);
-    lv_obj_set_width(r->detail, 150);
-    lv_obj_set_style_text_align(r->detail, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(r->detail, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(r->detail, LV_ALIGN_CENTER, 0, -11);
-    r->down = mk_label(r->box, f->tiny, COLOR_DOWN);
-    lv_obj_set_width(r->down, 150);
-    lv_obj_set_style_text_align(r->down, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(r->down, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(r->down, LV_ALIGN_CENTER, 0, 13);
-    set_hidden(r->box, true);
+static void build_cell(grid_cell_t *c, lv_obj_t *scr)
+{
+    c->box = mk_box(scr, 100, 40, COLOR_CELL, 12);
+    lv_obj_set_style_clip_corner(c->box, true, 0);
+    c->away_bar = mk_box(c->box, 6, 40, 0x334155, 0);
+    lv_obj_align(c->away_bar, LV_ALIGN_LEFT_MID, 0, 0);
+    c->home_bar = mk_box(c->box, 6, 40, 0x334155, 0);
+    lv_obj_align(c->home_bar, LV_ALIGN_RIGHT_MID, 0, 0);
+    c->away_abbr = mk_label(c->box, s_ui.grid_abbr, UI_TEXT);
+    c->home_abbr = mk_label(c->box, s_ui.grid_abbr, UI_TEXT);
+    c->away_score = mk_label(c->box, s_ui.grid_score, UI_TEXT);
+    c->home_score = mk_label(c->box, s_ui.grid_score, UI_TEXT);
+    c->dash = mk_label(c->box, s_ui.grid_abbr, UI_MUTED);
+    lv_label_set_text(c->dash, "-");
+    set_hidden(c->box, true);
 }
 
 static bool create_fonts(void)
 {
     ui_fonts_t *f = &s_ui.fonts;
     f->huge = mk_font(true, 84, 24);
+    f->xl = mk_font(true, 44, 48);
     f->big = mk_font(true, 34, 48);
     f->mid = mk_font(true, 24, 64);
     f->ticker = mk_font(false, 22, 128);
     f->small = mk_font(false, 16, 96);
-    f->tiny = mk_font(false, 14, 96);
-    return f->huge && f->big && f->mid && f->ticker && f->small && f->tiny;
+    s_ui.grid_abbr = mk_font(true, 20, 64);
+    s_ui.grid_score = mk_font(true, 28, 32);
+    return f->huge && f->xl && f->big && f->mid && f->ticker && f->small && s_ui.grid_abbr &&
+           s_ui.grid_score;
 }
 
 static void build_ui(void)
@@ -425,38 +541,39 @@ static void build_ui(void)
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     const ui_fonts_t *f = &s_ui.fonts;
 
-    s_ui.title = mk_label(scr, f->mid, UI_TEXT);
-    lv_label_set_text(s_ui.title, "NFL LIVE");
+    /* Not clickable: presses fall through to the screen's long-press handler. */
+    s_ui.content = lv_obj_create(scr);
+    lv_obj_remove_style_all(s_ui.content);
+    lv_obj_set_size(s_ui.content, UI_SCREEN, UI_SCREEN);
+    lv_obj_remove_flag(s_ui.content, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *root = s_ui.content;
+
+    s_ui.title = mk_label(root, f->mid, UI_TEXT);
     lv_obj_align(s_ui.title, LV_ALIGN_TOP_MID, 0, 30);
-    s_ui.subtitle = mk_label(scr, f->small, UI_MUTED);
+    s_ui.subtitle = mk_label(root, f->small, UI_MUTED);
     lv_obj_align(s_ui.subtitle, LV_ALIGN_TOP_MID, 0, 62);
 
-    for (int i = 0; i < ROWS_PER_PAGE; i++) {
-        build_row(&s_ui.rows[i], scr, ROWS_Y + i * (ROW_H + ROW_GAP));
+    build_single(root);
+    for (int i = 0; i < FEED_MAX_GAMES; i++) {
+        build_cell(&s_ui.cells[i], root);
     }
-    s_ui.message = mk_label(scr, f->mid, UI_MUTED);
+    s_ui.message = mk_label(root, f->mid, UI_MUTED);
     lv_obj_set_style_text_align(s_ui.message, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_ui.message, LV_ALIGN_CENTER, 0, -10);
 
-    s_ui.ticker_band = mk_box(scr, UI_SCREEN, TICKER_H, COLOR_TICKER, 0);
-    lv_obj_set_pos(s_ui.ticker_band, 0, TICKER_Y);
-    s_ui.ticker_label = mk_label(s_ui.ticker_band, f->ticker, UI_TEXT);
+    lv_obj_t *band = mk_box(root, UI_SCREEN, TICKER_H, COLOR_TICKER, 0);
+    lv_obj_set_pos(band, 0, TICKER_Y);
+    s_ui.ticker_label = mk_label(band, f->ticker, UI_TEXT);
     lv_label_set_long_mode(s_ui.ticker_label, LV_LABEL_LONG_MODE_CLIP);
     lv_obj_set_width(s_ui.ticker_label, LV_SIZE_CONTENT);
     lv_obj_align(s_ui.ticker_label, LV_ALIGN_LEFT_MID, UI_SCREEN, 0);
 
-    for (size_t i = 0; i < sizeof(s_ui.dots) / sizeof(s_ui.dots[0]); i++) {
-        s_ui.dots[i] = mk_box(scr, 8, 8, 0x475569, LV_RADIUS_CIRCLE);
-        set_hidden(s_ui.dots[i], true);
-    }
-
     lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(scr, on_tap, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(scr, on_long_press, LV_EVENT_LONG_PRESSED, NULL);
-    s_ui.page_timer = lv_timer_create(on_page_timer, PAGE_MS, NULL);
+    s_ui.view = VIEW_EMPTY;
+    s_ui.layout_key[0] = '\0';
     ui_celebrate_init();
-    render_header();
-    render_page();
+    render();
     ticker_next();
 }
 
@@ -496,8 +613,7 @@ void app_ui_set_status(app_ui_status_t status)
     }
     if (s_ui.status != status) {
         s_ui.status = status;
-        render_header();
-        render_page();
+        render();
     }
     bsp_display_unlock();
 }
@@ -508,9 +624,7 @@ void app_ui_set_board(const feed_scoreboard_t *board)
         return;
     }
     memcpy(s_ui.board, board, sizeof(*board));
-    sort_games();
-    render_header();
-    render_page();
+    render();
     bsp_display_unlock();
 }
 
@@ -556,18 +670,19 @@ void app_ui_sample_touchdown(feed_event_t *out)
     if (!bsp_display_lock(-1)) {
         return;
     }
-    const feed_scoreboard_t *b = s_ui.board;
-    if (b && b->count > 0) {
-        const feed_game_t *g = &b->games[s_ui.order[0]];
+    if (s_ui.shown_count > 0) {
+        const feed_game_t *g = &s_ui.board->games[s_ui.shown[0]];
         out->team = g->away;
         out->opponent = g->home;
-        snprintf(out->text, sizeof(out->text), "Preview  \xC2\xB7  %s @ %s", g->away.abbr,
-                 g->home.abbr);
+        snprintf(out->scorer, sizeof(out->scorer), "Preview");
+        snprintf(out->text, sizeof(out->text), "%s %d - %s %d", g->away.abbr, g->away.score,
+                 g->home.abbr, g->home.score);
     } else {
         out->team = (feed_team_t) {
             .abbr = "NFL", .name = "Touchdown", .color = 0x013369, .alt_color = 0xd50a0a
         };
         out->opponent = out->team;
+        snprintf(out->scorer, sizeof(out->scorer), "Preview");
         snprintf(out->text, sizeof(out->text), "Preview");
     }
     bsp_display_unlock();

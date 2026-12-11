@@ -53,6 +53,13 @@ static void sink(const feed_event_t *ev, void *ctx)
     snprintf(s->last_text, sizeof(s->last_text), "%s", ev->text);
 }
 
+static void capture_td(const feed_event_t *ev, void *ctx)
+{
+    if (ev->kind == FEED_EVENT_TOUCHDOWN) {
+        *(feed_event_t *)ctx = *ev;
+    }
+}
+
 static feed_scoreboard_t a, b;
 
 static void test_parse(void)
@@ -121,6 +128,39 @@ static void test_kickoff_and_final(void)
     CHECK(!feed_any_live(&b));
 }
 
+static void expect_scorer(const char *play, const char *want)
+{
+    char got[40];
+    const bool ok = feed_td_scorer(play, got, sizeof(got));
+    if (want ? (!ok || strcmp(got, want) != 0) : ok) {
+        printf("FAIL scorer: \"%s\" -> \"%s\" (want \"%s\")\n", play, got, want ? want : "");
+        s_fail++;
+    }
+}
+
+static void test_scorer(void)
+{
+    expect_scorer("(13:20 - 2nd) (Shotgun) K.Cousins pass short right to J.Jefferson for 12 yards, "
+                  "TOUCHDOWN.", "J.Jefferson");
+    expect_scorer("(4:02 - 3rd) R.Stevenson left end for 5 yards, TOUCHDOWN.", "R.Stevenson");
+    expect_scorer("A.St. Brown right end for 3 yards, TOUCHDOWN.", "A.St. Brown");
+    expect_scorer("J.Allen pass deep left INTERCEPTED by C.Gonzalez at NE 40. C.Gonzalez to "
+                  "BUF 0 for 60 yards, TOUCHDOWN.", "C.Gonzalez");
+    expect_scorer("D.Maye sacked at NE 20 (B.Smith). FUMBLES (B.Smith), RECOVERED by MIN-H.Phillips "
+                  "at NE 10. H.Phillips for 10 yards, TOUCHDOWN.", "H.Phillips");
+    expect_scorer("J.Jefferson 12 yd pass", NULL);
+    expect_scorer(NULL, NULL);
+
+    /* The scorer travels with the touchdown event, also one poll late. */
+    make(&a, "in", "13:20 - 2nd", 0, 0, "p1", "x");
+    make(&b, "in", "13:00 - 2nd", 0, 7, "p3", "W.Reichard extra point is GOOD");
+    snprintf(a.games[0].play, sizeof(a.games[0].play), "%s",
+             "K.Cousins pass short right to J.Jefferson for 12 yards, TOUCHDOWN.");
+    feed_event_t last = {0};
+    feed_diff(&a, &b, "", capture_td, &last);
+    CHECK(last.kind == FEED_EVENT_TOUCHDOWN && strcmp(last.scorer, "J.Jefferson") == 0);
+}
+
 static void dump_file(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -151,6 +191,7 @@ int main(int argc, char **argv)
     test_parse();
     test_touchdown_and_plays();
     test_kickoff_and_final();
+    test_scorer();
     if (argc > 1) {
         dump_file(argv[1]);
     }

@@ -6,6 +6,11 @@ The voice comes from the Windows speech synthesizer (System.Speech, run via
 PowerShell); the horn and crowd are synthesized here. Standard library only.
 
 Usage (Windows): python tools/gen_sound.py [--voice-wav existing.wav]
+
+--clip FILE instead takes a ready-made sound (16 kHz mono 16-bit WAV, e.g.
+converted with `ffmpeg -i in.webm -ac 1 -ar 16000 -sample_fmt s16 out.wav`),
+normalises it, fades the end and writes assets/touchdown_custom.pcm. The build
+prefers that file; it is git-ignored, so third-party audio stays local.
 """
 from __future__ import annotations
 
@@ -23,6 +28,8 @@ LENGTH_S = 4.0
 VOICE_AT_S = 0.55
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "components" / "app_sound" / "assets" / "touchdown.pcm"
+OUT_CUSTOM = OUT.with_name("touchdown_custom.pcm")
+FADE_S = 0.08
 
 SSML = (
     "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
@@ -105,10 +112,38 @@ def crowd(n: int, rng: random.Random) -> list[float]:
     return out
 
 
+def write_pcm(path: Path, samples: list[float]) -> None:
+    peak = max(abs(s) for s in samples) or 1.0
+    gain = 0.95 / peak
+    pcm = struct.pack(f"<{len(samples)}h",
+                      *(int(max(-1, min(1, s * gain)) * 32767) for s in samples))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(pcm)
+    with wave.open(str(path.with_suffix(".wav")), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(pcm)
+    print(f"Wrote {path} ({len(pcm)} bytes, {len(samples) / RATE:.2f} s) and "
+          f"{path.with_suffix('.wav').name}")
+
+
+def custom_clip(src: Path) -> None:
+    clip = read_wav(src)
+    fade = int(FADE_S * RATE)
+    for i in range(min(fade, len(clip))):
+        clip[-1 - i] *= i / fade
+    write_pcm(OUT_CUSTOM, clip)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--voice-wav", type=Path, help="use this 16 kHz mono WAV instead of TTS")
+    ap.add_argument("--clip", type=Path, help="use this 16 kHz mono WAV as the whole sound")
     args = ap.parse_args()
+    if args.clip:
+        custom_clip(args.clip)
+        return
 
     if args.voice_wav:
         voice = read_wav(args.voice_wav)

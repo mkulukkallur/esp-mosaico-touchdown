@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "feed_model.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,11 +179,107 @@ static void emit_play(const feed_game_t *g, const char *what, feed_event_fn fn, 
     fn(&ev, ctx);
 }
 
-static void emit_touchdown(const feed_game_t *g, bool home, feed_event_fn fn, void *ctx)
+/* Case-insensitive strstr for ASCII. */
+static const char *find_ci(const char *hay, const char *needle)
+{
+    const size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < n && hay[i] && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == n) {
+            return hay;
+        }
+    }
+    return NULL;
+}
+
+/* Copy a player name starting at s: "J.Jefferson", "A.St. Brown", "MIN-H.Smith"
+ * (team prefix dropped). Stops at a space not followed by a capitalised
+ * name part, or at ',', '(', ';'. */
+static bool copy_name(const char *s, char *out, size_t n)
+{
+    while (*s == ' ') {
+        s++;
+    }
+    const char *dash = strchr(s, '-');
+    const char *space = strchr(s, ' ');
+    if (dash && (!space || dash < space) && dash - s <= 3) {
+        s = dash + 1; /* "MIN-H.Smith" */
+    }
+    size_t len = 0;
+    while (s[len] && s[len] != ',' && s[len] != '(' && s[len] != ';') {
+        if (s[len] == ' ') {
+            /* Continue only across "St. Brown"-style name parts. */
+            const bool prev_dot = len > 0 && s[len - 1] == '.';
+            const bool next_cap = isupper((unsigned char)s[len + 1]) && s[len + 1] != 0;
+            const bool next_word_name = next_cap && !isupper((unsigned char)s[len + 2]);
+            if (!(prev_dot && next_word_name && len < 6)) {
+                break;
+            }
+        }
+        len++;
+    }
+    while (len > 0 && (s[len - 1] == '.' || s[len - 1] == ' ')) {
+        len--;
+    }
+    /* A name has an initial and a dot ("J.Jefferson"); "MIN 25" is a yard line. */
+    if (len < 3 || !memchr(s, '.', len) || len >= n) {
+        return false;
+    }
+    memcpy(out, s, len);
+    out[len] = '\0';
+    return true;
+}
+
+bool feed_td_scorer(const char *play, char *out, size_t n)
+{
+    out[0] = '\0';
+    if (!play || !find_ci(play, "touchdown")) {
+        return false;
+    }
+    /* Skip leading "(13:55 - 2nd)" / "(Shotgun)" groups. */
+    const char *s = play;
+    while (*s == ' ' || *s == '(') {
+        if (*s == '(') {
+            const char *close = strchr(s, ')');
+            if (!close) {
+                break;
+            }
+            s = close + 1;
+        } else {
+            s++;
+        }
+    }
+    const char *p;
+    /* Turnover returned for a score: the defender who recovered/intercepted. */
+    if ((p = find_ci(s, "intercepted by ")) != NULL) {
+        return copy_name(p + 15, out, n);
+    }
+    if ((p = find_ci(s, "recovered by ")) != NULL) {
+        return copy_name(p + 13, out, n);
+    }
+    /* Pass: the receiver after "to". */
+    if ((p = find_ci(s, " pass ")) != NULL && (p = find_ci(p, " to ")) != NULL &&
+            copy_name(p + 4, out, n)) {
+        return true;
+    }
+    /* Run, return or anything else: the player who opens the description. */
+    return copy_name(s, out, n);
+}
+
+static void emit_touchdown(const feed_game_t *g, const feed_game_t *p, bool home,
+                           feed_event_fn fn, void *ctx)
 {
     feed_event_t ev = {.kind = FEED_EVENT_TOUCHDOWN};
     ev.team = home ? g->home : g->away;
     ev.opponent = home ? g->away : g->home;
+    /* The scoring play is the latest one, or the previous if the extra point
+     * already followed it. */
+    if (!feed_td_scorer(g->play, ev.scorer, sizeof(ev.scorer))) {
+        feed_td_scorer(p->play, ev.scorer, sizeof(ev.scorer));
+    }
     snprintf(ev.text, sizeof(ev.text), "%s %d - %s %d", g->away.abbr, g->away.score,
              g->home.abbr, g->home.score);
     fn(&ev, ctx);
@@ -209,11 +306,11 @@ int feed_diff(const feed_scoreboard_t *prev, const feed_scoreboard_t *cur,
             n++;
         }
         if (g->away.score - p->away.score >= FEED_TD_MIN_POINTS) {
-            emit_touchdown(g, false, fn, ctx);
+            emit_touchdown(g, p, false, fn, ctx);
             n++;
         }
         if (g->home.score - p->home.score >= FEED_TD_MIN_POINTS) {
-            emit_touchdown(g, true, fn, ctx);
+            emit_touchdown(g, p, true, fn, ctx);
             n++;
         }
         if (p->state != FEED_GAME_FINAL && g->state == FEED_GAME_FINAL) {

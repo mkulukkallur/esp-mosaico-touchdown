@@ -60,6 +60,7 @@ typedef struct {
     char text[360];       /* ticker line (PLAY) or score line (TOUCHDOWN), UTF-8 */
     feed_team_t team;     /* TOUCHDOWN: the scoring team (score after the play) */
     feed_team_t opponent; /* TOUCHDOWN: the other team */
+    char scorer[40];      /* TOUCHDOWN: player who scored ("J.Jefferson"), or empty */
 } feed_event_t;
 
 typedef void (*feed_event_fn)(const feed_event_t *event, void *ctx);
@@ -80,6 +81,10 @@ bool feed_any_live(const feed_scoreboard_t *board);
 /* Earliest kickoff of a game that has not started and is later than now - 6 h
  * (a delayed start stays relevant), or 0 if none. */
 int64_t feed_next_kickoff(const feed_scoreboard_t *board, int64_t now);
+
+/* Extract the player who scored from a touchdown play description (ESPN
+ * play-by-play style). Returns false and leaves out empty when none is found. */
+bool feed_td_scorer(const char *play, char *out, size_t n);
 
 /* True if the game involves the favorite team (always true when unset). */
 bool feed_game_followed(const feed_game_t *game, const char *favorite);

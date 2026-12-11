@@ -147,7 +147,7 @@ static void add_text(lv_obj_t *parent, const feed_event_t *ev, uint32_t fg)
     lv_obj_set_style_text_align(head, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(head, -12, 0);
     lv_label_set_text(head, "TOUCH\nDOWN!!");
-    lv_obj_align(head, LV_ALIGN_CENTER, 0, -20);
+    lv_obj_align(head, LV_ALIGN_CENTER, 0, -42);
     lv_obj_update_layout(head);
     lv_obj_set_style_transform_pivot_x(head, lv_obj_get_width(head) / 2, 0);
     lv_obj_set_style_transform_pivot_y(head, lv_obj_get_height(head) / 2, 0);
@@ -167,10 +167,23 @@ static void add_text(lv_obj_t *parent, const feed_event_t *ev, uint32_t fg)
     lv_obj_set_style_text_font(team, f->big, 0);
     lv_obj_set_style_text_color(team, lv_color_hex(fg), 0);
     lv_label_set_text(team, name);
-    lv_obj_align(team, LV_ALIGN_CENTER, 0, 106);
+    lv_obj_align(team, LV_ALIGN_CENTER, 0, 74);
+
+    /* Who scored: slides up and fades in once the headline has popped. */
+    if (ev->scorer[0]) {
+        lv_obj_t *who = lv_label_create(parent);
+        lv_obj_set_style_text_font(who, f->mid, 0);
+        lv_obj_set_style_text_color(who, lv_color_hex(fg), 0);
+        lv_label_set_text(who, ev->scorer);
+        lv_obj_align(who, LV_ALIGN_CENTER, 0, 114);
+        lv_obj_set_style_opa(who, LV_OPA_TRANSP, 0);
+        start_anim(who, anim_opa, LV_OPA_TRANSP, LV_OPA_COVER, 400, 700, 1, false, NULL);
+        start_anim(who, (lv_anim_exec_xcb_t)lv_obj_set_y, 144, 114, 400, 700, 1, false,
+                   lv_anim_path_ease_out);
+    }
 
     lv_obj_t *score = lv_label_create(parent);
-    lv_obj_set_style_text_font(score, f->mid, 0);
+    lv_obj_set_style_text_font(score, f->small, 0);
     lv_obj_set_style_text_color(score, lv_color_hex(fg), 0);
     lv_obj_set_style_text_opa(score, LV_OPA_80, 0);
     lv_label_set_text(score, ev->text);
@@ -181,12 +194,18 @@ static void overlay_deleted(lv_anim_t *a)
 {
     lv_obj_delete(a->var);
     s_cel.overlay = NULL;
+    if (s_cel.count == 0) {
+        ui_board_set_hidden(false);
+    }
     show_next();
 }
 
 static void fade_out(lv_timer_t *t)
 {
     lv_obj_t *ov = lv_timer_get_user_data(t);
+    if (s_cel.count == 0) {
+        ui_board_set_hidden(false); /* revealed as the overlay fades */
+    }
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, ov);
@@ -201,6 +220,8 @@ static void show(const feed_event_t *ev)
 {
     const uint32_t bg = ev->team.color;
     const uint32_t fg = ui_contrast_text(bg);
+    /* Nothing of the scoreboard may draw over or show through the overlay. */
+    ui_board_set_hidden(true);
     lv_obj_t *ov = plain(lv_layer_top(), UI_SCREEN, UI_SCREEN, bg);
     lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE); /* swallow touches meanwhile */
     s_cel.overlay = ov;
